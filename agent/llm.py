@@ -149,6 +149,11 @@ def _post_stream(body, on_text, timeout=60):
                             on_text(d["text"])
                     elif d.get("type") == "input_json_delta":
                         partial[i] = partial.get(i, "") + d.get("partial_json", "")
+                    elif d.get("type") == "thinking_delta":
+                        # the model's private thinking has to be sent back whole on the next step, or the API refuses
+                        b["thinking"] = b.get("thinking", "") + d.get("thinking", "")
+                    elif d.get("type") == "signature_delta":
+                        b["signature"] = b.get("signature", "") + d.get("signature", "")
                 elif t == "message_delta":
                     stop = (ev.get("delta") or {}).get("stop_reason") or stop
                 elif t == "error":
@@ -163,7 +168,10 @@ def _post_stream(body, on_text, timeout=60):
             blocks[i]["input"] = json.loads(js) if js.strip() else {}
         except ValueError:
             blocks[i]["input"] = {}
-    return {"content": [blocks[i] for i in sorted(blocks)], "stop_reason": stop}
+    content = [blocks[i] for i in sorted(blocks)]
+    # an empty thinking block would be refused when sent back, so drop it
+    content = [b for b in content if not (b.get("type") == "thinking" and not b.get("thinking"))]
+    return {"content": content, "stop_reason": stop}
 
 
 def _screen_block(screen):

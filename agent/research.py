@@ -53,8 +53,20 @@ def _save(st):
         pass
 
 
+# Several teachers so he is not stuck on one style. Each morning a different one goes first, so they all get turns.
+DEFAULT_TEACHERS = "Trades by Sci, Humbled Trader, SMB Capital, Warrior Trading, Rayner Teo"
+
+
 def teachers():
-    return [t.strip().lstrip("@") for t in os.environ.get("RESEARCH_TEACHERS", "tradesbysci").split(",") if t.strip()]
+    return [t.strip().lstrip("@") for t in os.environ.get("RESEARCH_TEACHERS", DEFAULT_TEACHERS).split(",") if t.strip()]
+
+
+def _todays_order():
+    ts = teachers()
+    if not ts:
+        return []
+    i = datetime.date.today().toordinal() % len(ts)
+    return ts[i:] + ts[:i]
 
 
 def enabled():
@@ -181,7 +193,7 @@ def _new_teacher_video():
     import video
     st = _load()
     seen = set(st.get("studied", []))
-    for t in teachers():
+    for t in _todays_order():
         key = re.sub(r"[^a-z0-9]", "", t.lower())
         try:
             topic = "swing trading" if datetime.date.today().weekday() == 4 else "day trading"   # Fridays: one swing trading video

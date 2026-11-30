@@ -34,8 +34,19 @@ def key():
     return os.environ.get("ANTHROPIC_API_KEY", "").strip()
 
 
-def model_name():
+def full_model():
+    """The bigger everyday model. Used when the quick one is switched off or fails."""
     return os.environ.get("JARVIS_MODEL", "claude-sonnet-5-5").strip()
+
+
+def quick_model():
+    """The fast model for everyday questions, so he answers in a second or two. JARVIS_QUICK_MODEL=off goes back to JARVIS_MODEL."""
+    m = os.environ.get("JARVIS_QUICK_MODEL", "claude-haiku-5-5").strip()
+    return "" if m.lower() in ("", "off", "no", "0") else m
+
+
+def model_name():
+    return quick_model() or full_model()
 
 
 def available():
@@ -106,6 +117,55 @@ def _post(body, timeout=90):
         raise ModelUnavailable("Could not reach the model: %s" % e)
 
 
+def _post_stream(body, on_text, timeout=60):
+    """Same answer as _post, but read as it is written. Each piece of text is handed to on_text straight away,
+    so he can start speaking the first sentence while the rest is still coming."""
+    body = dict(body, stream=True)
+    req = urllib.request.Request(
+        api_url(), data=json.dumps(body).encode(), method="POST",
+        headers={"x-api-key": key(), "anthropic-version": "2023-06-01", "content-type": "application/json", "accept": "text/event-stream"})
+    blocks, partial, stop = {}, {}, None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            for raw in r:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    ev = json.loads(line[5:].strip())
+                except ValueError:
+                    continue
+                t = ev.get("type")
+                if t == "content_block_start":
+                    blocks[ev["index"]] = dict(ev.get("content_block") or {})
+                    if blocks[ev["index"]].get("type") == "tool_use":
+                        partial[ev["index"]] = ""
+                elif t == "content_block_delta":
+                    i, d = ev.get("index"), ev.get("delta") or {}
+                    b = blocks.setdefault(i, {"type": "text", "text": ""})
+                    if d.get("type") == "text_delta":
+                        b["text"] = b.get("text", "") + d.get("text", "")
+                        if d.get("text"):
+                            on_text(d["text"])
+                    elif d.get("type") == "input_json_delta":
+                        partial[i] = partial.get(i, "") + d.get("partial_json", "")
+                elif t == "message_delta":
+                    stop = (ev.get("delta") or {}).get("stop_reason") or stop
+                elif t == "error":
+                    raise ModelUnavailable("Model API error: %s" % str(ev.get("error"))[:200])
+    except urllib.error.HTTPError as e:
+        detail = e.read()[:200].decode("utf-8", "replace")
+        raise ModelUnavailable("Model API returned %d. %s" % (e.code, detail))
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise ModelUnavailable("Could not reach the model: %s" % e)
+    for i, js in partial.items():
+        try:
+            blocks[i]["input"] = json.loads(js) if js.strip() else {}
+        except ValueError:
+            blocks[i]["input"] = {}
+    return {"content": [blocks[i] for i in sorted(blocks)], "stop_reason": stop}
+
+
 def _screen_block(screen):
     """What the page is showing, as data. Text on screen can come from files or mail, so it is untrusted."""
     try:
@@ -115,8 +175,19 @@ def _screen_block(screen):
     return tools.wrap_data("screen", body) + "\n"
 
 
-def converse(text, history, toolbox, screen=None, image=None, wiring=None):
+def converse(text, history, toolbox, screen=None, image=None, wiring=None, on_text=None):
+    """on_text, when given, receives the spoken words as they are written (not used for think hard answers)."""
     deep = is_deep(text)
+    streamed = []
+
+    def heard(t):
+        streamed.append(t)
+        on_text(t)
+
+    def ask_model(b, timeout):
+        if on_text and not deep:
+            return _post_stream(b, heard, timeout=timeout)
+        return _post(b, timeout=timeout)
     system = build_system(wiring)
     if deep:
         system = system + [{"type": "text", "text": DEEP_SYSTEM}]
@@ -127,9 +198,18 @@ def converse(text, history, toolbox, screen=None, image=None, wiring=None):
     msgs = list(history) + [{"role": "user", "content": user}]
     cards, used, says, refresh, actions = [], [], {}, False, []
     reply = ""
+    model = deep_model() if deep else model_name()
     for _ in range(14 if deep else MAX_ROUNDS):
-        r = _post({"model": deep_model() if deep else model_name(), "max_tokens": 4000 if deep else 700, "system": system,
-                   "tools": tools.TOOL_SCHEMAS, "messages": msgs}, timeout=300 if deep else 90)
+        body = {"model": model, "max_tokens": 4000 if deep else 700, "system": system, "tools": tools.TOOL_SCHEMAS, "messages": msgs}
+        try:
+            r = ask_model(body, 300 if deep else 60)
+        except ModelUnavailable:
+            # If the quick model is unavailable or errors, answer with the bigger model instead of failing.
+            # Not once he has started speaking, or he would say it twice.
+            if deep or model == full_model() or streamed:
+                raise
+            model = body["model"] = full_model()
+            r = ask_model(body, 90)
         content = r.get("content", [])
         msgs.append({"role": "assistant", "content": content})
         if r.get("stop_reason") != "tool_use":
@@ -159,7 +239,9 @@ def converse(text, history, toolbox, screen=None, image=None, wiring=None):
     # Guardrail in code: a memory write is always said out loud.
     if "remember" in says and "memory" not in reply.lower():
         reply = says["remember"] + " " + reply
-    return {"reply": reply, "cards": cards, "tools": used, "refresh": refresh, "actions": actions}
+        if streamed:
+            on_text(" " + says["remember"])
+    return {"reply": reply, "cards": cards, "tools": used, "refresh": refresh, "actions": actions, "spoken": "".join(streamed).strip()}
 
 
 def _split_report(reply, question):

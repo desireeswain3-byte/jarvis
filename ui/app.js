@@ -737,21 +737,61 @@ async function ask(text, opts) {
   const ctl = new AbortController();
   inflight = ctl;
   let out;
+  // He starts speaking the first sentence while the rest of the answer is still being written.
+  const live = startStreamSpeech();
+  let heard = "";
+  let iosRest = "";
   try {
-    const r = await fetch("/api/ask", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ text }, window.JarvisSight ? await window.JarvisSight.attach() : {})), signal: ctl.signal });
-    out = await r.json();
-    if (!r.ok) throw new Error(out.error || r.statusText);
+    const r = await fetch("/api/ask_stream", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ text }, window.JarvisSight ? await window.JarvisSight.attach() : {})), signal: ctl.signal });
+    if (!r.ok || !r.body) { const j = await r.json().catch(() => ({})); throw new Error(j.error || r.statusText); }
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let pending = "";
+    const handle = (ln) => {
+      if (!ln.trim()) return;
+      let ev;
+      try { ev = JSON.parse(ln); } catch (e) { return; }
+      if (ev.type === "say" && ev.text) {
+        heard = (heard + " " + ev.text).trim();
+        setCaption(heard, "JARVIS:");
+        // iPhone: the first sentence plays at once and the rest as one clip, because iOS can block a long chain of clips
+        if (IS_IOS && live.count() >= 1) iosRest = (iosRest + " " + ev.text).trim();
+        else live.push(ev.text);
+      } else if (ev.type === "done") out = ev.out;
+    };
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      pending += dec.decode(value, { stream: true });
+      const lines = pending.split("\n");
+      pending = lines.pop();
+      lines.forEach(handle);
+    }
+    handle(pending + dec.decode());
+    if (!out) throw new Error("The answer was cut off.");
   } catch (e) {
-    if (e.name === "AbortError") return;
-    alertBar("The request failed.", e.message);
-    resumeListening();
-    return;
+    if (e.name === "AbortError") { live.cancel(); return; }
+    if (heard) { live.cancel(); alertBar("The answer was cut off.", e.message); resumeListening(); return; }
+    // The live answer did not work, so ask the ordinary way instead of giving up.
+    try {
+      const r2 = await fetch("/api/ask", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ text }, window.JarvisSight ? await window.JarvisSight.attach() : {})), signal: ctl.signal });
+      out = await r2.json();
+      if (!r2.ok) throw new Error(out.error || r2.statusText);
+    } catch (e2) {
+      live.cancel();
+      if (e2.name === "AbortError") return;
+      alertBar("The request failed.", e2.message + " (live: " + e.message + ")");
+      resumeListening();
+      return;
+    }
   } finally {
     if (inflight === ctl) inflight = null;
   }
+  if (iosRest) live.push(iosRest);
   const hasCards = !!(out.cards && out.cards.length);
   if (hasCards) renderCards(out.cards);
-  if (out.reply) setCaption(out.reply, "JARVIS:");
+  if (heard) setCaption(heard, "JARVIS:");
+  else if (out.reply) setCaption(out.reply, "JARVIS:");
   await runActions(out.actions);
   if (hasCards) afterShow();
   if (window.JarvisSight && window.JarvisSight.on()) {
@@ -762,7 +802,80 @@ async function ask(text, opts) {
   else badge("#b-model", "MODEL: " + (status ? status.model.name : "on"), "ok");
   if (out.mode === "offline" && out.error && !warnedModel) { warnedModel = true; alertBar("The model is unavailable, so this was keyword routing.", out.error); }   // the red badge stays on; the pop-up shows once
   if (out.refresh) loadGraph();
-  await speak(out.reply);
+  if (live.count()) await live.end();
+  else { live.cancel(); await speak(out.reply); }
+}
+/* Speaks sentences as they arrive: each one is turned into audio while the one before it plays. */
+function startStreamSpeech() {
+  const token = ++speakToken;
+  const parts = [];
+  const made = [];
+  let ended = false, wake = null, played = 0, cancelled = false;
+  const canSpeak = () => !muted && status && status.voice.tts;
+  const nudge = () => { if (wake) { const w = wake; wake = null; w(); } };
+  const audioFor = (i) => made[i] || (made[i] = (async () => {
+    const r = await fetch("/api/speak", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: parts[i], voice: chosenVoice, speed: engineSpeed() }) });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || r.statusText); }
+    speedApplied = r.headers.get("X-Speed-Applied") === "1";
+    return URL.createObjectURL(await r.blob());
+  })());
+  const loop = (async () => {
+    let i = 0;
+    for (;;) {
+      if (cancelled || token !== speakToken) return;
+      if (i >= parts.length) {
+        if (ended) break;
+        await new Promise((res) => { wake = res; });
+        continue;
+      }
+      if (!canSpeak()) { i++; continue; }
+      let url;
+      try { url = await audioFor(i); }
+      catch (e) { if (i === 0) alertBar("Voice output failed.", e.message); break; }
+      if (cancelled || token !== speakToken) { URL.revokeObjectURL(url); return; }
+      if (i + 1 < parts.length) audioFor(i + 1);
+      pauseRecorder();
+      setState("speaking");
+      audioEl.src = url;
+      applyRate();
+      const done = new Promise((res) => { audioEl.onended = res; audioEl.onpause = res; });
+      try { await audioEl.play(); }
+      catch (e) {
+        URL.revokeObjectURL(url);
+        const from = i;
+        // Blocked by the browser: once the whole answer is in, play the rest on the next click so nothing is lost.
+        while (!ended && !cancelled) await new Promise((res) => { wake = res; });
+        pendingPlay = () => { speak(parts.slice(from).join(" ")); };
+        alertBar("The browser blocked audio playback.", "Click anywhere on the page and the reply will play.");
+        resumeListening();
+        return;
+      }
+      played++;
+      await done;
+      URL.revokeObjectURL(url);
+      i++;
+      if (i < parts.length) audioFor(i);
+    }
+    if (token !== speakToken || cancelled) return;
+    if (!played) { resumeListening(); return; }
+    setTimeout(() => { if (state === "speaking") resumeListening(); }, 350);
+  })();
+  return {
+    push(t) {
+      if (!t || !String(t).trim()) return;
+      parts.push(String(t).trim());
+      if (parts.length === 1 && canSpeak()) audioFor(0);   // start making the first sentence's audio straight away
+      nudge();
+    },
+    count: () => parts.length,
+    end() {
+      ended = true;
+      nudge();
+      if (!canSpeak() && !muted && !warnedTts && status) { warnedTts = true; alertBar("Voice output is off.", "Add a voice key to .env and restart. Replies are shown as text."); }
+      return loop;
+    },
+    cancel() { cancelled = true; ended = true; nudge(); },
+  };
 }
 let chosenVoice = "";
 /* Split a reply into pieces so he starts talking after the first sentence instead of after the whole reply. */

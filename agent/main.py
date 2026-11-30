@@ -4,6 +4,7 @@ import json
 import mimetypes
 import subprocess
 import os
+import re
 import sys
 import time
 import threading
@@ -58,6 +59,7 @@ class State:
 
 
 S = None
+SENTENCE = re.compile(r"^\s*(.+?[.!?]+[\"')\]]*)(?=\s)", re.S)   # one finished sentence at the start of the text
 
 
 def allowed_hosts():
@@ -215,6 +217,8 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             return self.send_json(413, {"error": "That file is too big. Videos up to 200 MB work." if path == "/api/learn_file" else str(e)})
         try:
+            if path == "/api/ask_stream":
+                return self.api_ask_stream(json.loads(raw or b"{}"))
             if path == "/api/ask":
                 return self.api_ask(json.loads(raw or b"{}"))
             if path == "/api/tool":
@@ -326,6 +330,88 @@ class Handler(BaseHTTPRequestHandler):
             S.history.append({"role": "assistant", "content": out["reply"] or "(no reply)"})
             del S.history[:-MAX_TURNS * 2]
         self.send_json(200, out)
+
+    def api_ask_stream(self, body):
+        """Like api_ask, but sends each finished sentence as soon as the model writes it (one JSON object per line),
+        so the page can start speaking while he is still thinking. The last line has the full answer."""
+        text = str(body.get("text", "")).strip()[:2000]
+        if not text:
+            return self.send_json(400, {"error": "Empty question."})
+        screen = body.get("screen") if isinstance(body.get("screen"), dict) else None
+        image = body.get("image") if isinstance(body.get("image"), str) else None
+        if image and (not image.startswith("data:image/jpeg;base64,") or len(image) > 3_000_000):
+            image = None
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        gone = []
+
+        def line(obj):
+            if gone:
+                return
+            try:
+                self.wfile.write((json.dumps(obj) + "\n").encode("utf-8"))
+                self.wfile.flush()
+            except OSError:
+                gone.append(True)   # the page went away; finish the answer anyway so history stays right
+
+        buf = [""]
+        sent = []
+
+        def flush(final=False):
+            while True:
+                m = SENTENCE.match(buf[0])
+                if not m:
+                    break
+                piece = m.group(1).strip()
+                if not sent and len(piece) < 25 and not final:
+                    nxt = SENTENCE.match(buf[0][m.end():])
+                    if not nxt:
+                        break   # wait, so a tiny opener like "Certainly." goes out with the next sentence
+                    piece = (piece + " " + nxt.group(1).strip())
+                    buf[0] = buf[0][m.end() + nxt.end():]
+                else:
+                    buf[0] = buf[0][m.end():]
+                sent.append(piece)
+                line({"type": "say", "text": piece})
+            if final and buf[0].strip():
+                sent.append(buf[0].strip())
+                line({"type": "say", "text": buf[0].strip()})
+                buf[0] = ""
+
+        def on_text(t):
+            buf[0] += t
+            flush()
+
+        with S.lock:
+            try:
+                if not llm.available():
+                    raise llm.ModelUnavailable("ANTHROPIC_API_KEY is not set in .env")
+                out = llm.converse(text, S.history, S.toolbox, screen=screen, image=image, wiring=self.wiring(), on_text=on_text)
+                out["mode"] = "model"
+                out["saw"] = {"screen": bool(screen), "image_kb": (len(image) * 3 // 4 // 1024) if image else 0}
+                S.last_model_error = None
+            except llm.ModelUnavailable as e:
+                S.last_model_error = str(e)
+                if sent or buf[0].strip():
+                    # He had already started answering when the connection dropped: keep what he said.
+                    out = {"reply": (" ".join(sent) + " " + buf[0]).strip(), "cards": [], "tools": [], "refresh": False, "actions": [],
+                           "mode": "model", "saw": {"screen": bool(screen), "image_kb": 0}, "error": str(e)}
+                else:
+                    out = llm.offline(text, S.history, S.toolbox)
+                    out["mode"] = "offline"
+                    out["saw"] = {"screen": False, "image_kb": 0}
+                    out["error"] = str(e)
+            flush(final=True)
+            out["streamed"] = bool(sent)
+            S.history.append({"role": "user", "content": text})
+            S.history.append({"role": "assistant", "content": out["reply"] or out.get("spoken") or "(no reply)"})
+            del S.history[:-MAX_TURNS * 2]
+        line({"type": "done", "out": out})
 
     def api_tool(self, body):
         name = body.get("name")

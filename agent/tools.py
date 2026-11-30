@@ -103,7 +103,7 @@ TOOL_SCHEMAS = [
      "description": "Five items at most, ordered by what moves money.",
      "input_schema": {"type": "object", "properties": {}}},
     {"name": "trading",
-     "description": "The simulated trading vault. SAMPLE DATA ONLY, no broker is connected and nothing real is ever bought or sold. Actions: show (open the vault: equity, circuit breaker, cash sweep, trade pipeline, risk shields), set_breaker (change the daily circuit breaker limit, amount in dollars), set_sweep (change the auto cash sweep threshold, amount in dollars), status.",
+     "description": "The trading vault screen. When her broker is connected (it is, through Alpaca) it shows her REAL broker account, the practice account unless she switched to live: equity, today's change, cash, the daily loss stop, recent orders, open positions and the safety settings. Only if no broker is connected or it cannot be reached does it fall back to sample data, and then it says so. Actions: show (open the vault), status (the same numbers, spoken), set_breaker (change the daily loss stop in dollars; with the broker connected this really limits new orders), set_sweep (sample data only, changes nothing real).",
      "input_schema": {"type": "object", "properties": {
          "action": {"type": "string", "enum": ["show", "set_breaker", "set_sweep", "status"]},
          "amount": {"type": "number"}}, "required": ["action"]}},
@@ -1042,10 +1042,26 @@ class Toolbox:
                 return {"say": "What amount?", "card": None, "facts": "no valid amount given", "actions": []}
             key, label = ("breaker", "Circuit breaker") if a == "set_breaker" else ("sweep", "Cash sweep")
             v[key] = round(n, 2)
+            if key == "breaker" and broker.configured():
+                say = "Daily loss stop set to %s dollars. Autopilot's own daily limits still apply if they are lower." % ("%g" % n)
+                return {"say": say, "card": self._trading_card(), "facts": "Breaker setting changed to $%.2f; the real stop is the smallest of this and autopilot's daily limits." % n, "actions": []}
             say = "%s set to %s dollars. Simulated, nothing real moved." % (label, ("%g" % n))
             return {"say": say, "card": self._trading_card(), "facts": "%s changed to $%.2f in the simulated vault only." % (label, n), "actions": []}
+        card = self._trading_card()
+        if card.get("source") in ("paper", "live"):
+            # Her real broker account (practice unless she switched to live), so say the real numbers, never "sample data".
+            label = "practice" if card["source"] == "paper" else "LIVE"
+            pos = card.get("positions") or []
+            say = "%sYour %s account: equity %s, %s." % ("Opening the trading vault. " if a == "show" else "", label, card["equity"], card["today"])
+            facts = "Real broker account (%s). Equity %s, %s, cash ready %s, daily loss stop %s, %d open position%s, recent orders: %s." % (
+                label, card["equity"], card["today"], card.get("sweep", ""), card["breaker"], len(pos), "" if len(pos) == 1 else "s",
+                "; ".join("%s %s %s %s" % (t.get("time", ""), t.get("action", ""), t.get("symbol", ""), t.get("status", "")) for t in (card.get("trades") or [])[:5]) or "none")
+            return {"say": say, "card": card, "facts": facts, "actions": []}
+        if card.get("note"):
+            say = "I couldn't reach the broker just now, so the vault is showing sample data. Try again in a minute."
+            return {"say": say, "card": card, "facts": card["note"] + " Figures shown are SAMPLE DATA.", "actions": []}
         say = "Opening the trading vault. It's sample data, nothing live." if a == "show" else "Demo mode. No broker is connected, and every figure is sample data."
-        return {"say": say, "card": self._trading_card(), "facts": "Simulated vault shown. Equity %s, breaker %s, sweep %s. SAMPLE DATA, no broker." % (v["equity"], v["breaker"], v["sweep"]), "actions": []}
+        return {"say": say, "card": card, "facts": "Simulated vault shown. Equity %s, breaker %s, sweep %s. SAMPLE DATA, no broker." % (v["equity"], v["breaker"], v["sweep"]), "actions": []}
 
     STREAMS = {"focus": "focus", "spa": "spa"}   # made in the browser (ui/ambience.js), no internet needed
     QUOTE = {"text": "The individual has always had to struggle to keep from being overwhelmed by the tribe.", "by": "Friedrich Nietzsche"}

@@ -23,6 +23,7 @@ import llm
 import memory
 
 STATE = memory.MEM / "trading" / "research_state.json"
+STATE_LOCK = threading.Lock()
 LESSONS = memory.MEM / "trading" / "lessons"
 NOTES = memory.MEM / "trading" / "research"
 TRANSCRIPTS = memory.MEM / "trading" / "transcripts"
@@ -181,9 +182,10 @@ def learn_video(toolbox, ref):
         vid = items[0]["id"]
     title, text = video.transcript(vid, MAX_TEXT)
     out = learn(toolbox, text, "%s (youtube.com/watch?v=%s)" % (title or "YouTube video", vid))
-    if out.get("ok"):
+    with STATE_LOCK:
+        # marked as seen even with no captions, so he does not keep trying the same video
         st = _load()
-        st["studied"] = sorted(set(st.get("studied", [])) | {vid})[-500:]
+        st["studied"] = sorted(set(st.get("studied", [])) | {vid})[-3000:]
         _save(st)
     return out
 
@@ -216,16 +218,85 @@ def _new_teacher_video(skip_teachers=(), skip_ids=()):
         if t in skip_teachers:
             continue
         key = re.sub(r"[^a-z0-9]", "", t.lower())
-        try:
-            topic = "swing trading" if datetime.date.today().weekday() == 4 else "day trading"   # Fridays: one swing trading video
-            items = video.search("%s %s" % (t, topic), 12)
-        except Exception:  # noqa: BLE001
-            continue
-        for it in items:
-            if key and key in re.sub(r"[^a-z0-9]", "", it.get("channel", "").lower()) and it["id"] not in seen:
-                it["_teacher"] = t
-                return it
+        first = "swing trading" if datetime.date.today().weekday() == 4 else "day trading"   # Fridays: swing trading first
+        # Many different searches, so he keeps finding videos he has not studied instead of the same top dozen.
+        for topic in [first] + [x for x in TOPICS if x != first]:
+            try:
+                items = video.search("%s %s" % (t, topic), 12)
+            except Exception:  # noqa: BLE001
+                continue
+            for it in items:
+                if key and key in re.sub(r"[^a-z0-9]", "", it.get("channel", "").lower()) and it["id"] not in seen:
+                    it["_teacher"] = t
+                    return it
     return None
+
+
+TOPICS = ["day trading", "trading course", "strategy", "entries", "risk management", "market structure", "support and resistance",
+          "trends", "price action", "psychology", "stop loss", "VWAP", "candlestick patterns", "breakout", "pullback", "small account",
+          "how to start trading", "trade recap", "swing trading", "scalping", "liquidity", "mistakes"]
+
+
+# ---------- catch-up study: works through the teachers' videos all day, not just once a morning ----------
+def catchup_cap():
+    """Most videos he studies by himself in one day on top of the morning ones. RESEARCH_CATCHUP=0 turns it off."""
+    try:
+        return max(0, min(40, int(os.environ.get("RESEARCH_CATCHUP", "10"))))
+    except ValueError:
+        return 10
+
+
+def catchup_minutes():
+    try:
+        return max(10, int(os.environ.get("RESEARCH_CATCHUP_MINUTES", "40")))
+    except ValueError:
+        return 40
+
+
+def catchup_due(st, now_ts=None, day=None):
+    now_ts = now_ts or time.time()
+    day = day or time.strftime("%Y-%m-%d")
+    if catchup_cap() == 0:
+        return False
+    done_today = st.get("catchup_count", 0) if st.get("catchup_day") == day else 0
+    if done_today >= catchup_cap() or st.get("catchup_empty") == day:
+        return False
+    return now_ts - float(st.get("catchup_last", 0)) >= catchup_minutes() * 60
+
+
+def catchup(toolbox):
+    """Study one more video he has not seen, from the next teacher in turn. Quiet: no notification per video."""
+    if not BUSY.acquire(blocking=False):
+        return
+    try:
+        day = time.strftime("%Y-%m-%d")
+        ts = teachers()
+        with STATE_LOCK:
+            st = _load()
+            turn = int(st.get("catchup_turn", 0))
+        it = None
+        for k in range(len(ts)):
+            t = ts[(turn + k) % len(ts)]
+            it = _new_teacher_video(skip_teachers=[x for x in ts if x != t])
+            if it:
+                turn = (turn + k + 1) % len(ts)
+                break
+        if it:
+            learn_video(toolbox, it["id"])
+        with STATE_LOCK:
+            st = _load()
+            st["catchup_last"] = time.time()
+            st["catchup_turn"] = turn
+            if it:
+                st["catchup_count"] = (st.get("catchup_count", 0) if st.get("catchup_day") == day else 0) + 1
+                st["catchup_day"] = day
+            else:
+                st["catchup_empty"] = day   # nothing new found today; try again tomorrow
+            _save(st)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        BUSY.release()
 
 
 def _write_note(kind, title, body):
@@ -350,6 +421,12 @@ def tick(toolbox, push):
     st = _load()
     kind = due(now, st)
     if not kind:
+        if catchup_due(st) and not BUSY.locked():
+            with STATE_LOCK:
+                st = _load()
+                st["catchup_last"] = time.time()   # claim this slot before the thread starts
+                _save(st)
+            threading.Thread(target=catchup, args=(toolbox,), daemon=True).start()
         return
     st[kind] = now.strftime("%Y-%m-%d")
     _save(st)

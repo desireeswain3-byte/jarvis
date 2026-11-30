@@ -188,12 +188,33 @@ def learn_video(toolbox, ref):
     return out
 
 
-def _new_teacher_video():
+def videos_per_day():
+    try:
+        return max(0, min(5, int(os.environ.get("RESEARCH_VIDEOS", "2"))))
+    except ValueError:
+        return 2
+
+
+def _new_teacher_videos(n):
+    """Up to n videos he has not studied yet, each from a different teacher, so he learns by himself every morning."""
+    picked, used = [], set()
+    for _ in range(n):
+        it = _new_teacher_video(skip_teachers=used, skip_ids={p["id"] for p in picked})
+        if not it:
+            break
+        picked.append(it)
+        used.add(it.get("_teacher"))
+    return picked
+
+
+def _new_teacher_video(skip_teachers=(), skip_ids=()):
     """The newest video from a teacher channel that he has not studied yet."""
     import video
     st = _load()
-    seen = set(st.get("studied", []))
+    seen = set(st.get("studied", [])) | set(skip_ids)
     for t in _todays_order():
+        if t in skip_teachers:
+            continue
         key = re.sub(r"[^a-z0-9]", "", t.lower())
         try:
             topic = "swing trading" if datetime.date.today().weekday() == 4 else "day trading"   # Fridays: one swing trading video
@@ -202,6 +223,7 @@ def _new_teacher_video():
             continue
         for it in items:
             if key and key in re.sub(r"[^a-z0-9]", "", it.get("channel", "").lower()) and it["id"] not in seen:
+                it["_teacher"] = t
                 return it
     return None
 
@@ -226,16 +248,17 @@ def morning(toolbox, push):
         res, err = toolbox._ddg(q)
         if res:
             facts.append(_wrap("web: " + q, "\n".join("%s: %s" % (r["title"], r["snippet"]) for r in res)))
-    vid_note, video_lessons = "", []
-    it = _new_teacher_video()
-    if it:
+    vid_notes, video_lessons, teachers_done = [], [], []
+    for it in _new_teacher_videos(videos_per_day()):
         try:
             v = learn_video(toolbox, it["id"])
             if v.get("ok"):
-                video_lessons = v.get("lessons", [])
-                vid_note = "Studied \"%s\" by %s. %s" % (it["title"], it.get("channel", ""), v.get("summary", ""))
+                video_lessons += v.get("lessons", [])
+                teachers_done.append(it.get("channel", "a teacher"))
+                vid_notes.append("Studied \"%s\" by %s. %s" % (it["title"], it.get("channel", ""), v.get("summary", "")))
         except Exception:  # noqa: BLE001
-            vid_note = ""
+            pass
+    vid_note = "\n\n".join(vid_notes)
     import watch
     prompt = ("It is the morning of %s, before the US market opens. Write her morning research brief from this material.\n%s\n"
               "Her watchlist: %s. Autopilot buys stocks up 2%% or more on heavy volume, with a 3%% stop.\n"
@@ -249,8 +272,9 @@ def morning(toolbox, push):
     _write_note("morning", "Morning research", note)
     toolbox.vault.refresh()
     say = str(out.get("say", "")).strip() or "Morning research is done and saved."
-    if video_lessons:
-        say += " I also studied a new %s video and saved %d lesson%s." % (it.get("channel", "teacher"), len(video_lessons), "" if len(video_lessons) == 1 else "s")
+    if teachers_done:
+        say += " I also studied %d new video%s (%s) and saved %d lesson%s." % (
+            len(teachers_done), "" if len(teachers_done) == 1 else "s", ", ".join(teachers_done), len(video_lessons), "" if len(video_lessons) == 1 else "s")
     push("research", say)
     return say
 
